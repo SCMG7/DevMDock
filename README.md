@@ -53,6 +53,16 @@ If you need environment variables from the activate script, chain the commands:
 > 3.  Click **Open** in the warning dialog.
 > *(You only need to do this once).*
 
+**Troubleshooting:** If the **Right-Click > Open** trick doesn't give you an "Open" button, macOS Gatekeeper might have blocked the app completely. Here is the fix:
+
+> 1.  **Open System Settings** (or System Preferences).
+> 2.  Go to **Privacy & Security**.
+> 3.  Scroll down to the **Security** section.
+> 4.  You will see a message: *"DevDock" was blocked from use because it is not from an identified developer.*
+> 5.  Click the **Open Anyway** button.
+> 6.  Enter your Mac password or Touch ID.
+> 7.  The dialog will pop up one last time, but now it will have an **Open** button. Click it.
+
 ### Option 2: Build from Source
 Requirements: Xcode 14+
 1.  Clone this repository.
