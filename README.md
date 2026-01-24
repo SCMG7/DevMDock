@@ -2,8 +2,8 @@
 
 **A native macOS menu bar utility for managing local development servers.** Stop juggling 10 terminal tabs. Manage your `localhost` processes directly from the menu bar.
 
-![DevDock Screenshot](https://via.placeholder.com/800x500.png?text=Add+Your+Screenshot+Here)
-*(Replace this link with a real screenshot of your app!)*
+![devdock](https://github.com/user-attachments/assets/3203799e-8c8b-4e2a-a3db-7ac15e2c8677)
+
 
 ## 🚀 Why DevDock?
 Every web developer knows the pain:
