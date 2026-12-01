@@ -2,6 +2,15 @@ import Foundation
 import SwiftUI
 import Combine
 
+/// One line in a port's activity log
+struct PortEvent: Identifiable {
+    enum Kind { case opened, data, closed }
+    let id = UUID()
+    let time = Date()
+    let kind: Kind
+    let text: String
+}
+
 /// Manages workspaces, persistence, and background scanning
 class WorkspaceManager: ObservableObject {
     
@@ -10,7 +19,27 @@ class WorkspaceManager: ObservableObject {
     @Published var workspaces: [Workspace] = []
     @Published var ghostPorts: [ListeningPort] = []
     @Published var settings: AppSettings = AppSettings()
+
+    /// False until the first port scan has finished, so the UI can say
+    /// "Scanning…" instead of claiming there are no active ports.
+    @Published var hasCompletedScan = false
     
+    /// Ports that had data moving through them in the last few seconds
+    @Published var activePorts: Set<Int> = []
+    
+    /// Connection activity seen on each listening port since launch
+    @Published var portEvents: [Int: [PortEvent]] = [:]
+
+    /// Connections currently open on each listening port
+    @Published var openConnections: [Int: [PortConnection]] = [:]
+
+    private var lastConnections: [String: PortConnection]?
+    private let maxEventsPerPort = 300
+    private var lastActivity: [Int: Date] = [:]
+    
+    /// How long a port stays marked active after its last traffic
+    private let activityHold: TimeInterval = 6
+
     // MARK: - Private Properties
     
     private let processRunner = ProcessRunner()
@@ -189,7 +218,7 @@ class WorkspaceManager: ObservableObject {
     
     func startGhostDetection() {
         scanTimer?.invalidate()
-        scanTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+        scanTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.scanForGhostPorts()
         }
         // Initial scan
@@ -204,20 +233,100 @@ class WorkspaceManager: ObservableObject {
     func scanForGhostPorts() {
         Task {
             let allPorts = await portScanner.scanListeningPorts()
-            
-            // Get PIDs of our managed processes
-            let managedPids = Set(workspaces.compactMap { $0.processId })
-            
-            // Get ports claimed by our workspaces
-            let managedPorts = Set(workspaces.compactMap { $0.port })
-            
-            // Filter out ports we're managing (by PID or by port number)
-            let ghosts = allPorts.filter { port in
-                !managedPids.contains(port.pid) && !managedPorts.contains(port.port)
-            }
-            
+            let connections = await portScanner.sampleConnections()
+
+            // Workspace state is only touched on the main thread
             await MainActor.run {
-                self.ghostPorts = ghosts
+                // Get PIDs of our managed processes
+                let managedPids = Set(self.workspaces.compactMap { $0.processId })
+
+                // Get ports claimed by our workspaces
+                let managedPorts = Set(self.workspaces.compactMap { $0.port })
+
+                // Filter out ports we're managing (by PID or by port number)
+                let ghosts = allPorts.filter { port in
+                    !managedPids.contains(port.pid) && !managedPorts.contains(port.port)
+                }
+
+                if self.ghostPorts != ghosts {
+                    self.ghostPorts = ghosts
+                }
+                // Compare connections with the previous sample to build the
+                // activity log and to know which ports have traffic.
+                let now = Date()
+                let listening = Set(allPorts.map { $0.port })
+                var current: [String: PortConnection] = [:]
+                for connection in connections where listening.contains(connection.localPort) {
+                    current[connection.id] = connection
+                }
+
+                var newEvents: [Int: [PortEvent]] = [:]
+                func log(_ port: Int, _ kind: PortEvent.Kind, _ text: String, countsAsActivity: Bool = true) {
+                    newEvents[port, default: []].append(PortEvent(kind: kind, text: text))
+                    if countsAsActivity {
+                        self.lastActivity[port] = now
+                    }
+                }
+                func amounts(_ bytesIn: Int64, _ bytesOut: Int64) -> String {
+                    "in \(Self.bytes(bytesIn)) · out \(Self.bytes(bytesOut))"
+                }
+
+                if let previous = self.lastConnections {
+                    for id in current.keys.sorted() {
+                        guard let connection = current[id] else { continue }
+                        if let old = previous[id] {
+                            let deltaIn = connection.bytesIn - old.bytesIn
+                            let deltaOut = connection.bytesOut - old.bytesOut
+                            if deltaIn != 0 || deltaOut != 0 {
+                                log(connection.localPort, .data, "\(connection.who)  \(amounts(deltaIn, deltaOut))")
+                            }
+                        } else {
+                            log(connection.localPort, .opened,
+                                "\(connection.who) connected  \(amounts(connection.bytesIn, connection.bytesOut))")
+                        }
+                    }
+                    for id in previous.keys.sorted() where current[id] == nil {
+                        guard let old = previous[id] else { continue }
+                        log(old.localPort, .closed,
+                            "\(old.who) disconnected  total \(amounts(old.bytesIn, old.bytesOut))")
+                    }
+                } else {
+                    // First sample: note what is already connected
+                    for id in current.keys.sorted() {
+                        guard let connection = current[id] else { continue }
+                        log(connection.localPort, .opened,
+                            "\(connection.who) already connected  \(amounts(connection.bytesIn, connection.bytesOut))",
+                            countsAsActivity: false)
+                    }
+                }
+                self.lastConnections = current
+
+                if !newEvents.isEmpty {
+                    var events = self.portEvents
+                    for (port, added) in newEvents {
+                        var list = (events[port] ?? []) + added
+                        if list.count > self.maxEventsPerPort {
+                            list.removeFirst(list.count - self.maxEventsPerPort)
+                        }
+                        events[port] = list
+                    }
+                    self.portEvents = events
+                }
+
+                let open = Dictionary(grouping: current.values.sorted { $0.id < $1.id }, by: { $0.localPort })
+                if open != self.openConnections {
+                    self.openConnections = open
+                }
+
+                self.lastActivity = self.lastActivity.filter { now.timeIntervalSince($0.value) < self.activityHold }
+                let active = Set(self.lastActivity.keys)
+                if active != self.activePorts {
+                    self.activePorts = active
+                }
+                
+                if !self.hasCompletedScan {
+                    self.hasCompletedScan = true
+                }
             }
         }
     }
@@ -240,6 +349,12 @@ class WorkspaceManager: ObservableObject {
     var filteredGhostPorts: [ListeningPort] {
         ghostPorts
             .filter { settings.shouldShow(port: $0.port) }
+            .filter { port in
+                // Starred ports are always shown
+                !settings.hideBackgroundPorts
+                    || settings.isAllowed(port: port.port)
+                    || !settings.isBackground(port)
+            }
             .sorted { port1, port2 in
                 // Allowed (starred) ports first
                 let allowed1 = settings.isAllowed(port: port1.port)
@@ -249,6 +364,31 @@ class WorkspaceManager: ObservableObject {
                 }
                 return port1.port < port2.port
             }
+    }
+    
+    /// How many unblocked, unstarred ports count as background noise
+    var backgroundPortCount: Int {
+        ghostPorts.filter {
+            settings.shouldShow(port: $0.port)
+                && !settings.isAllowed(port: $0.port)
+                && settings.isBackground($0)
+        }.count
+    }
+
+    func toggleHideBackgroundPorts() {
+        settings.hideBackgroundPorts.toggle()
+        saveSettings()
+    }
+
+    /// Give a port a custom name; an empty name removes it
+    func renamePort(_ port: Int, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            settings.portNames.removeValue(forKey: port)
+        } else {
+            settings.portNames[port] = trimmed
+        }
+        saveSettings()
     }
     
     /// Add port to allowed list (star)
@@ -338,6 +478,20 @@ class WorkspaceManager: ObservableObject {
     }
     
     // MARK: - Helpers
+
+    func clearEvents(for port: Int) {
+        portEvents[port] = nil
+    }
+
+    private static let byteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter
+    }()
+
+    static func bytes(_ count: Int64) -> String {
+        byteFormatter.string(fromByteCount: max(count, 0))
+    }
     
     private func timestamp() -> String {
         let formatter = DateFormatter()
