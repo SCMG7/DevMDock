@@ -8,7 +8,8 @@ struct ContentView: View {
     @State private var showLogsForWorkspace: Workspace?
     @State private var editingWorkspace: Workspace?
     @State private var activityPort: Int?
-    /// Set when "Add project" was clicked on an existing group
+    @AppStorage("showFavouritesOnly") private var showFavouritesOnly = false
+/// Set when "Add project" was clicked on an existing group
     @State private var addToGroup: WorkspaceGroupRef?
 
     // Panel size, remembered between launches
@@ -338,24 +339,32 @@ struct ContentView: View {
     // MARK: - Ghost Ports Section
     
     private var ghostPortsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let rows = manager.portRows(favouritesOnly: showFavouritesOnly)
+
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("OTHER ACTIVE PORTS")
+                Text("PORTS")
                     .font(.caption)
                     .fontWeight(.semibold)
                     .foregroundColor(.secondary)
-                
+
                 Spacer()
-                
-                // Show blocked count if any
+
+                // Removed ports can be brought back from here
                 if !manager.settings.blockedPorts.isEmpty {
-                    Text("\(manager.settings.blockedPorts.count) blocked")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
+                    Button {
+                        manager.restoreHiddenPorts()
+                    } label: {
+                        Text("\(manager.settings.blockedPorts.count) hidden · Restore")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(.accentColor)
+                    .help("Put the ports you removed back in the list")
                 }
 
                 // Toggle for system and temporary ports
-                if manager.backgroundPortCount > 0 {
+                if !showFavouritesOnly && manager.backgroundPortCount > 0 {
                     Button {
                         manager.toggleHideBackgroundPorts()
                     } label: {
@@ -369,7 +378,16 @@ struct ContentView: View {
                     .help("System services and temporary ports (49152 and up)")
                 }
             }
-            
+
+            Picker("Show", selection: $showFavouritesOnly) {
+                Text("All").tag(false)
+                Text(manager.settings.allowedPorts.isEmpty
+                     ? "Favourites"
+                     : "Favourites (\(manager.settings.allowedPorts.count))").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
             if !manager.hasCompletedScan {
                 HStack {
                     Spacer()
@@ -383,41 +401,52 @@ struct ContentView: View {
                     .padding(.vertical, 12)
                     Spacer()
                 }
-            } else if manager.filteredGhostPorts.isEmpty {
+            } else if rows.isEmpty {
                 HStack {
                     Spacer()
                     VStack(spacing: 4) {
-                        Image(systemName: "checkmark.circle")
+                        Image(systemName: showFavouritesOnly ? "star" : "checkmark.circle")
                             .font(.title2)
-                            .foregroundColor(.green)
-                        Text("No active ports")
+                            .foregroundColor(.secondary)
+                        Text(showFavouritesOnly
+                             ? "Star a port to keep it here, even when it is not running"
+                             : "No active ports")
                             .font(.caption)
                             .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
                     }
                     .padding(.vertical, 12)
                     Spacer()
                 }
             } else {
-                LazyVStack(spacing: 6) {
-                    ForEach(manager.filteredGhostPorts) { port in
+                LazyVStack(spacing: 2) {
+                    ForEach(rows) { row in
                         GhostPortRow(
-                            port: port,
-                            isAllowed: manager.settings.isAllowed(port: port.port),
-                            onKill: { manager.killGhostPort(port) },
-                            onAllow: { manager.allowPort(port.port) },
-                            onBlock: { manager.blockPort(port.port) },
-                            onUnallow: { manager.unallowPort(port.port) },
-                            customName: manager.settings.portNames[port.port],
-                            isActive: manager.activePorts.contains(port.port),
-                            onOpen: { activityPort = port.port },
-                            onRename: { manager.renamePort(port.port, to: $0) }
+                            model: row,
+                            customName: manager.settings.portNames[row.port],
+                            isFavourite: manager.settings.isAllowed(port: row.port),
+                            isActive: manager.activePorts.contains(row.port),
+                            isPendingStop: manager.pendingStops.contains(row.port),
+                            isStarting: manager.startingPorts.contains(row.port),
+                            stopDelay: manager.stopDelay,
+                            onSwitch: { manager.togglePort(row) },
+                            onToggleFavourite: {
+                                if manager.settings.isAllowed(port: row.port) {
+                                    manager.unallowPort(row.port)
+                                } else {
+                                    manager.allowPort(row.port)
+                                }
+                            },
+                            onDelete: { manager.blockPort(row.port) },
+                            onRename: { manager.renamePort(row.port, to: $0) },
+                            onOpen: { activityPort = row.port }
                         )
                     }
                 }
             }
         }
     }
-    
+
     // MARK: - Footer
     
     private var footerView: some View {
@@ -511,8 +540,7 @@ struct ContentView: View {
                 Button {
                     showLogsForWorkspace = nil
                 } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.caption)
+                    BackButtonLabel()
                 }
                 .buttonStyle(.plain)
                 
@@ -598,8 +626,7 @@ struct PortActivityView: View {
                 Button {
                     onClose()
                 } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.caption)
+                    BackButtonLabel()
                 }
                 .buttonStyle(.plain)
 
@@ -716,6 +743,31 @@ struct PortActivityView: View {
     }
 }
 
+// MARK: - Back Button
+
+/// The back arrow on every sub-screen. The arrow is small, but the area
+/// that takes the click is a full 30 point square around it.
+struct BackButtonLabel: View {
+    @State private var isHovered = false
+
+    var body: some View {
+        Image(systemName: "chevron.left")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundColor(isHovered ? .primary : .secondary)
+            .frame(width: 30, height: 30)
+            .background(
+                Circle().fill(Color.primary.opacity(isHovered ? 0.1 : 0))
+            )
+            .contentShape(Rectangle())
+            .onHover { isHovered = $0 }
+            // Keep the header the same height and the arrow where it was
+            .padding(.vertical, -7)
+            .padding(.leading, -8)
+            .help("Back")
+            .accessibilityLabel("Back")
+    }
+}
+
 // MARK: - Resize Grip
 
 /// Three diagonal lines in the bottom-right corner, like a classic window grip
@@ -737,7 +789,7 @@ struct ResizeGrip: View {
 struct SettingsView: View {
     @Binding var isPresented: Bool
     @EnvironmentObject var manager: WorkspaceManager
-    
+
     var body: some View {
         VStack(spacing: 0) {
             // Header
@@ -745,141 +797,46 @@ struct SettingsView: View {
                 Button {
                     isPresented = false
                 } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.caption)
+                    BackButtonLabel()
                 }
                 .buttonStyle(.plain)
-                
+
                 Text("Settings")
                     .font(.headline)
-                
+
                 Spacer()
-                
-                if !manager.settings.allowedPorts.isEmpty || !manager.settings.blockedPorts.isEmpty {
-                    Button("Clear All") {
-                        manager.clearAllFilters()
-                    }
-                    .font(.caption)
-                    .foregroundColor(.red)
-                    .buttonStyle(.plain)
-                }
             }
             .padding()
             .background(Color(nsColor: .windowBackgroundColor).opacity(0.8))
-            
+
             Divider()
-            
+
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    // Kill on quit toggle
-                    VStack(alignment: .leading, spacing: 8) {
-                        Toggle(isOn: Binding(
-                            get: { manager.settings.killOnQuit },
-                            set: { 
-                                manager.settings.killOnQuit = $0
-                                manager.saveSettings()
-                            }
-                        )) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Kill servers on quit")
-                                    .font(.body)
-                                Text("Stop all managed workspace servers when app quits")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                        .toggleStyle(.switch)
+                Toggle(isOn: Binding(
+                    get: { manager.settings.killOnQuit },
+                    set: {
+                        manager.settings.killOnQuit = $0
+                        manager.saveSettings()
                     }
-                    .padding(.bottom, 8)
-                    
-                    Divider()
-                    
-                    // Allowed (starred) ports
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Image(systemName: "star.fill")
-                                .foregroundColor(.yellow)
-                            Text("ALLOWED PORTS")
-                                .font(.caption)
-                                .fontWeight(.semibold)
-                                .foregroundColor(.secondary)
-                        }
-                        
-                        if manager.settings.allowedPorts.isEmpty {
-                            Text("No starred ports. Star a port to always show it.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .padding(.vertical, 8)
-                        } else {
-                            FlowLayout(spacing: 6) {
-                                ForEach(Array(manager.settings.allowedPorts).sorted(), id: \.self) { port in
-                                    HStack(spacing: 4) {
-                                        Text(":\(port)")
-                                            .font(.caption)
-                                            .fontWeight(.medium)
-                                        
-                                        Button {
-                                            manager.unallowPort(port)
-                                        } label: {
-                                            Image(systemName: "xmark")
-                                                .font(.caption2)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .foregroundColor(.secondary)
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color.green.opacity(0.2))
-                                    .cornerRadius(6)
-                                }
-                            }
-                        }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Stop servers on quit")
+                            .font(.body)
+                        Text("Stops every workspace server DevMDock started when the app quits")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    
-                    Divider()
-                    
-                    // Blocked (banned) ports
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Image(systemName: "nosign")
-                                .foregroundColor(.red)
-                            Text("BLOCKED PORTS")
-                                .font(.caption)
-                                .fontWeight(.semibold)
-                                .foregroundColor(.secondary)
-                        }
-                        
-                        if manager.settings.blockedPorts.isEmpty {
-                            Text("No blocked ports. Block a port to hide it.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .padding(.vertical, 8)
-                        } else {
-                            FlowLayout(spacing: 6) {
-                                ForEach(Array(manager.settings.blockedPorts).sorted(), id: \.self) { port in
-                                    HStack(spacing: 4) {
-                                        Text(":\(port)")
-                                            .font(.caption)
-                                            .fontWeight(.medium)
-                                        
-                                        Button {
-                                            manager.unblockPort(port)
-                                        } label: {
-                                            Image(systemName: "xmark")
-                                                .font(.caption2)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .foregroundColor(.secondary)
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color.red.opacity(0.2))
-                                    .cornerRadius(6)
-                                }
-                            }
-                        }
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color.primary.opacity(0.05))
+                )
                 .padding()
             }
         }
@@ -999,8 +956,7 @@ struct AddWorkspaceOverlay: View {
                 Button {
                     isPresented = false
                 } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.caption)
+                    BackButtonLabel()
                 }
                 .buttonStyle(.plain)
 
@@ -1298,8 +1254,7 @@ struct EditWorkspaceOverlay: View {
                 Button {
                     isPresented = false
                 } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.caption)
+                    BackButtonLabel()
                 }
                 .buttonStyle(.plain)
                 

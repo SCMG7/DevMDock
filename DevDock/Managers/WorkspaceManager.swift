@@ -2,6 +2,26 @@ import Foundation
 import SwiftUI
 import Combine
 
+/// A process that was switched off from the port list, with what is
+/// needed to start it again
+struct StoppedPort: Equatable {
+    let port: Int
+    let pid: pid_t
+    let processName: String
+    let launch: LaunchInfo
+}
+
+/// What one row of the port list shows: something listening, something
+/// that was switched off, or a favourite that is not running
+struct PortRowModel: Identifiable, Equatable {
+    let port: Int
+    let listener: ListeningPort?
+    let stopped: StoppedPort?
+
+    var id: Int { port }
+    var processName: String? { listener?.processName ?? stopped?.processName }
+}
+
 /// One line in a port's activity log
 struct PortEvent: Identifiable {
     enum Kind { case opened, data, closed }
@@ -34,7 +54,20 @@ class WorkspaceManager: ObservableObject {
     @Published var openConnections: [Int: [PortConnection]] = [:]
 
     private var lastConnections: [String: PortConnection]?
-    private let maxEventsPerPort = 300
+
+    /// Processes switched off from the list during this session
+    @Published var stoppedPorts: [Int: StoppedPort] = [:]
+
+    /// Ports whose switch was turned off and can still be undone
+    @Published var pendingStops: Set<Int> = []
+
+    /// Ports that were switched back on and have not started listening yet
+    @Published var startingPorts: Set<Int> = []
+
+    /// How long a stop can be undone before the process is really killed
+    let stopDelay: TimeInterval = 3
+    private var pendingStopWork: [Int: DispatchWorkItem] = [:]
+private let maxEventsPerPort = 300
     private var lastActivity: [Int: Date] = [:]
     
     /// How long a port stays marked active after its last traffic
@@ -273,6 +306,15 @@ class WorkspaceManager: ObservableObject {
                 if self.ghostPorts != ghosts {
                     self.ghostPorts = ghosts
                 }
+
+                // A stopped port that is listening again under a new process
+                // is no longer stopped.
+                for port in allPorts {
+                    if let stopped = self.stoppedPorts[port.port], stopped.pid != port.pid {
+                        self.stoppedPorts[port.port] = nil
+                        self.startingPorts.remove(port.port)
+                    }
+                }
                 // Compare connections with the previous sample to build the
                 // activity log and to know which ports have traffic.
                 let now = Date()
@@ -365,8 +407,120 @@ class WorkspaceManager: ObservableObject {
         }
     }
     
+    // MARK: - Port Switch
+
+    /// The switch on a port row was clicked
+    func togglePort(_ row: PortRowModel) {
+        if pendingStops.contains(row.port) {
+            cancelStop(row.port)
+        } else if let listener = row.listener {
+            requestStop(listener)
+        } else if row.stopped != nil {
+            startStoppedPort(row.port)
+        }
+    }
+
+    /// Switch off: wait a moment first, so a slip of the hand can be undone
+    private func requestStop(_ port: ListeningPort) {
+        guard !pendingStops.contains(port.port) else { return }
+        pendingStops.insert(port.port)
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.performStop(port)
+        }
+        pendingStopWork[port.port] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + stopDelay, execute: work)
+    }
+
+    func cancelStop(_ port: Int) {
+        pendingStopWork[port]?.cancel()
+        pendingStopWork[port] = nil
+        pendingStops.remove(port)
+    }
+
+    private func performStop(_ port: ListeningPort) {
+        pendingStopWork[port.port] = nil
+
+        Task {
+            // Note how it was started before it is gone
+            let info = await portScanner.launchInfo(pid: port.pid)
+
+            await MainActor.run {
+                guard self.pendingStops.contains(port.port) else { return }
+                self.pendingStops.remove(port.port)
+
+                // Only kill what the row was showing
+                guard self.ghostPorts.contains(where: { $0.port == port.port && $0.pid == port.pid }) else { return }
+
+                if let info {
+                    self.stoppedPorts[port.port] = StoppedPort(port: port.port,
+                                                               pid: port.pid,
+                                                               processName: port.processName,
+                                                               launch: info)
+                }
+                self.killGhostPort(port)
+            }
+        }
+    }
+
+    /// Switch on: run the same program again, with the same arguments,
+    /// environment and folder
+    private func startStoppedPort(_ port: Int) {
+        guard let stopped = stoppedPorts[port], !startingPorts.contains(port) else { return }
+
+        do {
+            try processRunner.launchDetached(stopped.launch)
+        } catch {
+            print("Failed to start \(stopped.launch.executable): \(error)")
+            return
+        }
+
+        startingPorts.insert(port)
+        for delay in [1.0, 3.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.scanForGhostPorts()
+            }
+        }
+        // Give up on "Starting…" if nothing shows up
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+            self?.startingPorts.remove(port)
+        }
+    }
+
+    /// Rows for the port list. The Favourites tab also lists starred ports
+    /// that are not running, so they work as a watch list.
+    func portRows(favouritesOnly: Bool) -> [PortRowModel] {
+        var rows: [Int: PortRowModel] = [:]
+
+        if favouritesOnly {
+            for port in settings.allowedPorts {
+                rows[port] = PortRowModel(port: port,
+                                          listener: ghostPorts.first { $0.port == port },
+                                          stopped: stoppedPorts[port])
+            }
+        } else {
+            for listener in filteredGhostPorts {
+                rows[listener.port] = PortRowModel(port: listener.port,
+                                                   listener: listener,
+                                                   stopped: stoppedPorts[listener.port])
+            }
+            for (port, stopped) in stoppedPorts where rows[port] == nil && settings.shouldShow(port: port) {
+                rows[port] = PortRowModel(port: port, listener: nil, stopped: stopped)
+            }
+        }
+
+        return rows.values.sorted { first, second in
+            let firstStarred = settings.isAllowed(port: first.port)
+            let secondStarred = settings.isAllowed(port: second.port)
+            if firstStarred != secondStarred {
+                return firstStarred
+            }
+            return first.port < second.port
+        }
+    }
+
     // MARK: - Port Filter Management
-    
+
     /// Get filtered ghost ports (excludes blocked, shows allowed first)
     var filteredGhostPorts: [ListeningPort] {
         ghostPorts
@@ -500,6 +654,12 @@ class WorkspaceManager: ObservableObject {
     }
     
     // MARK: - Helpers
+
+    /// Bring back every port that was removed from the list
+    func restoreHiddenPorts() {
+        settings.blockedPorts.removeAll()
+        saveSettings()
+    }
 
     func clearEvents(for port: Int) {
         portEvents[port] = nil
