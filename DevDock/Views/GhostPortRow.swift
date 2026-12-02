@@ -7,24 +7,34 @@ struct GhostPortRow: View {
     let onAllow: () -> Void
     let onBlock: () -> Void
     let onUnallow: () -> Void
+    var customName: String? = nil
+    var isActive: Bool = false
+    var onOpen: () -> Void = {}
+    var onRename: (String) -> Void = { _ in }
     
     @State private var isHovered = false
     @State private var isConfirmingKill = false
+    @State private var isRenaming = false
+    @State private var draftName = ""
+    @FocusState private var nameFieldFocused: Bool
     
     var body: some View {
         HStack(spacing: 8) {
             // Status indicator
+            // Green while data is moving through the port, grey when idle
             Circle()
-                .fill(isAllowed ? Color.green : Color.orange)
-                .frame(width: 10, height: 10)
+                .fill(isActive ? Color.green : Color.secondary.opacity(0.4))
+                .frame(width: 9, height: 9)
+                .help(isActive ? "Traffic in the last few seconds" : "Listening, no traffic right now")
             
             // Port info
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(":\(port.port)")
-                        .font(.system(.body, design: .rounded))
+                        .font(.system(.subheadline, design: .rounded))
                         .fontWeight(.semibold)
-                        .foregroundColor(isAllowed ? .green : .orange)
+                        .monospacedDigit()
+                        .foregroundColor(isActive ? .green : .secondary)
                     
                     if isAllowed {
                         Image(systemName: "star.fill")
@@ -32,20 +42,57 @@ struct GhostPortRow: View {
                             .foregroundColor(.yellow)
                     }
                     
-                    Text(port.processName)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                    if isRenaming {
+                        TextField(port.processName, text: $draftName)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.body)
+                            .focused($nameFieldFocused)
+                            .onSubmit { commitRename() }
+                            .onExitCommand { isRenaming = false }
+                    } else if let customName {
+                        Text(customName)
+                            .font(.body)
+                            .fontWeight(.semibold)
+                            .lineLimit(1)
+                    } else {
+                        Text(port.processName)
+                            .font(.body)
+                            .lineLimit(1)
+                    }
                 }
                 
-                Text("PID: \(port.pid)")
+                Text(customName == nil ? "PID: \(port.pid)" : "\(port.processName) · PID: \(port.pid)")
                     .font(.caption2)
                     .foregroundColor(.secondary)
+                    .lineLimit(1)
             }
             
             Spacer()
             
             // Actions
-            if isHovered || isConfirmingKill {
+            if isRenaming {
+                HStack(spacing: 6) {
+                    Button {
+                        commitRename()
+                    } label: {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundColor(.green)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Save name (leave empty to reset)")
+                    
+                    Button {
+                        isRenaming = false
+                    } label: {
+                        Image(systemName: "xmark.circle")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Cancel")
+                }
+            } else if isHovered || isConfirmingKill {
                 if isConfirmingKill {
                     // Inline kill confirmation
                     HStack(spacing: 4) {
@@ -81,6 +128,19 @@ struct GhostPortRow: View {
                     .cornerRadius(4)
                 } else {
                     HStack(spacing: 6) {
+                        // Rename button
+                        Button {
+                            draftName = customName ?? ""
+                            isRenaming = true
+                            nameFieldFocused = true
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.caption)
+                                .foregroundColor(.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Rename")
+                        
                         // Star/Unstar button
                         if isAllowed {
                             Button {
@@ -134,9 +194,15 @@ struct GhostPortRow: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .contentShape(Rectangle())
+        .onTapGesture {
+            // Clicking the row opens its activity log
+            if !isRenaming && !isConfirmingKill {
+                onOpen()
+            }
+        }
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(isHovered ? (isAllowed ? Color.green.opacity(0.1) : Color.orange.opacity(0.1)) : Color.clear)
+                .fill(isHovered ? (isActive ? Color.green.opacity(0.12) : Color.secondary.opacity(0.12)) : Color.clear)
         )
         .onHover { hovering in
             isHovered = hovering
@@ -144,6 +210,11 @@ struct GhostPortRow: View {
                 isConfirmingKill = false
             }
         }
+    }
+    
+    private func commitRename() {
+        onRename(draftName)
+        isRenaming = false
     }
 }
 

@@ -7,6 +7,12 @@ struct ContentView: View {
     @State private var hoveredWorkspace: UUID?
     @State private var showLogsForWorkspace: Workspace?
     @State private var editingWorkspace: Workspace?
+    @State private var activityPort: Int?
+    
+    // Panel size, remembered between launches
+    @AppStorage("panelWidth") private var panelWidth: Double = 320
+    @AppStorage("panelHeight") private var panelHeight: Double = 520
+    @State private var resizeStart: (mouse: CGPoint, size: CGSize)?
     
     var body: some View {
         ZStack {
@@ -32,10 +38,69 @@ struct ContentView: View {
             if let workspace = editingWorkspace {
                 editWorkspaceOverlay(for: workspace)
             }
+
+            // Port Activity Overlay
+            if let port = activityPort {
+                PortActivityView(port: port, onClose: { activityPort = nil })
+                    .environmentObject(manager)
+                    .background(Color(nsColor: .windowBackgroundColor))
+            }
         }
-        .frame(width: 320)
-        .frame(height: 350)
+        .frame(width: panelWidth, height: panelHeight)
+        .overlay(alignment: .bottomTrailing) {
+            resizeHandle
+        }
         // Note: Removed fixedSize and animations to prevent SwiftUI constraint crashes in MenuBarExtra
+        // Rescan every time the panel opens, so the port list is current
+        // rather than up to one timer interval old.
+        .onAppear {
+            manager.scanForGhostPorts()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            manager.scanForGhostPorts()
+        }
+    }
+    
+    // MARK: - Resize Handle
+    
+    private var resizeHandle: some View {
+        ResizeGrip()
+            .frame(width: 18, height: 18)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if inside {
+                    resizeCursor.push()
+                } else {
+                    NSCursor.pop()
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                    .onChanged { _ in
+                        // Track the mouse in screen coordinates: the panel
+                        // itself moves and grows during the drag, so view
+                        // coordinates would jitter.
+                        let mouse = NSEvent.mouseLocation
+                        if resizeStart == nil {
+                            resizeStart = (mouse, CGSize(width: panelWidth, height: panelHeight))
+                        }
+                        guard let start = resizeStart else { return }
+                        let maxHeight = max(300, (NSScreen.main?.visibleFrame.height ?? 900) - 20)
+                        panelWidth = min(max(start.size.width + (mouse.x - start.mouse.x), 280), 900)
+                        panelHeight = min(max(start.size.height - (mouse.y - start.mouse.y), 300), maxHeight)
+                    }
+                    .onEnded { _ in
+                        resizeStart = nil
+                    }
+            )
+            .help("Drag to resize")
+    }
+    
+    private var resizeCursor: NSCursor {
+        if #available(macOS 15.0, *) {
+            return NSCursor.frameResize(position: .bottomRight, directions: .all)
+        }
+        return NSCursor.crosshair
     }
     
     // MARK: - Main Content
@@ -78,7 +143,7 @@ struct ContentView: View {
                 .font(.title2)
                 .foregroundColor(.accentColor)
             
-            Text("DevDock")
+            Text("DevMDock")
                 .font(.headline)
             
             Spacer()
@@ -112,7 +177,7 @@ struct ContentView: View {
     private var emptyStateView: some View {
         VStack(spacing: 12) {
             Image(systemName: "folder.badge.plus")
-                .font(.system(size: 40))
+                .font(.system(size: 26))
                 .foregroundColor(.secondary)
             
             Text("No Workspaces")
@@ -129,7 +194,7 @@ struct ContentView: View {
             .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 40)
+        .padding(.vertical, 10)
     }
     
     // MARK: - Workspaces Section
@@ -171,23 +236,50 @@ struct ContentView: View {
                 
                 Spacer()
                 
-                // Show blocked count if any (fixed width to prevent layout shift)
+                // Show blocked count if any
                 if !manager.settings.blockedPorts.isEmpty {
-                    Text("\(manager.settings.blockedPorts.count) hidden")
+                    Text("\(manager.settings.blockedPorts.count) blocked")
                         .font(.caption2)
                         .foregroundColor(.secondary)
-                        .frame(minWidth: 60, alignment: .trailing)
+                }
+
+                // Toggle for system and temporary ports
+                if manager.backgroundPortCount > 0 {
+                    Button {
+                        manager.toggleHideBackgroundPorts()
+                    } label: {
+                        Text(manager.settings.hideBackgroundPorts
+                             ? "Show all (+\(manager.backgroundPortCount))"
+                             : "Hide system (\(manager.backgroundPortCount))")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(.accentColor)
+                    .help("System services and temporary ports (49152 and up)")
                 }
             }
             
-            if manager.filteredGhostPorts.isEmpty {
+            if !manager.hasCompletedScan {
+                HStack {
+                    Spacer()
+                    VStack(spacing: 4) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Scanning for active ports…")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 12)
+                    Spacer()
+                }
+            } else if manager.filteredGhostPorts.isEmpty {
                 HStack {
                     Spacer()
                     VStack(spacing: 4) {
                         Image(systemName: "checkmark.circle")
                             .font(.title2)
                             .foregroundColor(.green)
-                        Text("No ghost ports")
+                        Text("No active ports")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -203,7 +295,11 @@ struct ContentView: View {
                             onKill: { manager.killGhostPort(port) },
                             onAllow: { manager.allowPort(port.port) },
                             onBlock: { manager.blockPort(port.port) },
-                            onUnallow: { manager.unallowPort(port.port) }
+                            onUnallow: { manager.unallowPort(port.port) },
+                            customName: manager.settings.portNames[port.port],
+                            isActive: manager.activePorts.contains(port.port),
+                            onOpen: { activityPort = port.port },
+                            onRename: { manager.renamePort(port.port, to: $0) }
                         )
                     }
                 }
@@ -232,6 +328,7 @@ struct ContentView: View {
             .foregroundColor(.secondary)
         }
         .padding(12)
+        .padding(.trailing, 10)  // leave room for the resize grip
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.5))
     }
     
@@ -339,6 +436,169 @@ struct ContentView: View {
             return .secondary
         }
         return .primary
+    }
+}
+
+// MARK: - Port Activity
+
+/// Live log of connections and data moving through one port
+struct PortActivityView: View {
+    let port: Int
+    let onClose: () -> Void
+    @EnvironmentObject var manager: WorkspaceManager
+
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    private var events: [PortEvent] { manager.portEvents[port] ?? [] }
+    private var connections: [PortConnection] { manager.openConnections[port] ?? [] }
+    private var listener: ListeningPort? { manager.ghostPorts.first { $0.port == port } }
+
+    private var title: String {
+        manager.settings.portNames[port] ?? listener?.processName ?? "not listening"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            HStack(spacing: 6) {
+                Button {
+                    onClose()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+
+                Circle()
+                    .fill(manager.activePorts.contains(port) ? Color.green : Color.secondary.opacity(0.4))
+                    .frame(width: 9, height: 9)
+
+                Text(":\(String(port))")
+                    .font(.headline)
+                    .monospacedDigit()
+
+                Text(title)
+                    .font(.headline)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+
+                Spacer()
+
+                if !events.isEmpty {
+                    Button("Clear") {
+                        manager.clearEvents(for: port)
+                    }
+                    .font(.caption)
+                    .buttonStyle(.plain)
+                    .foregroundColor(.secondary)
+                }
+            }
+            .padding()
+            .background(Color(nsColor: .windowBackgroundColor).opacity(0.8))
+
+            Divider()
+
+            // Open connections
+            VStack(alignment: .leading, spacing: 4) {
+                Text("OPEN CONNECTIONS (\(connections.count))")
+                    .font(.caption2)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.secondary)
+
+                if connections.isEmpty {
+                    Text("Nothing is connected right now")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(connections) { connection in
+                                HStack {
+                                    Text(connection.who)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer()
+                                    Text("in \(WorkspaceManager.bytes(connection.bytesIn)) · out \(WorkspaceManager.bytes(connection.bytesOut))")
+                                        .foregroundColor(.secondary)
+                                }
+                                .font(.system(.caption, design: .monospaced))
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 90)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            // Activity log
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        if events.isEmpty {
+                            Text("No activity recorded yet. Connections and data amounts appear here as they happen.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        } else {
+                            ForEach(events) { event in
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Text(Self.timeFormatter.string(from: event.time))
+                                        .foregroundColor(.secondary)
+                                    Text(event.text)
+                                        .foregroundColor(color(for: event.kind))
+                                        .textSelection(.enabled)
+                                }
+                                .font(.system(.caption, design: .monospaced))
+                                .id(event.id)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+                }
+                .onAppear {
+                    if let last = events.last {
+                        proxy.scrollTo(last.id, anchor: .bottom)
+                    }
+                }
+                .onChange(of: events.count) { _ in
+                    if let last = events.last {
+                        proxy.scrollTo(last.id, anchor: .bottom)
+                    }
+                }
+            }
+        }
+    }
+
+    private func color(for kind: PortEvent.Kind) -> Color {
+        switch kind {
+        case .opened: return .green
+        case .data: return .primary
+        case .closed: return .secondary
+        }
+    }
+}
+
+// MARK: - Resize Grip
+
+/// Three diagonal lines in the bottom-right corner, like a classic window grip
+struct ResizeGrip: View {
+    var body: some View {
+        Path { path in
+            for step in 1...3 {
+                let offset = CGFloat(step * 4)
+                path.move(to: CGPoint(x: 15, y: 15 - offset))
+                path.addLine(to: CGPoint(x: 15 - offset, y: 15))
+            }
+        }
+        .stroke(Color.secondary.opacity(0.8), lineWidth: 1)
     }
 }
 

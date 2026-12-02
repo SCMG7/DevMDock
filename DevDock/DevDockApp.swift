@@ -6,13 +6,21 @@ struct DevDockApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     
     var body: some Scene {
-        MenuBarExtra("DevDock", systemImage: "server.rack") {
+        MenuBarExtra {
             ContentView()
                 .environmentObject(manager)
                 .onAppear {
                     // Pass manager to AppDelegate for quit handling
                     appDelegate.workspaceManager = manager
                 }
+        } label: {
+            // Show how many active ports were found, right in the menu bar,
+            // so they are visible before the panel is opened.
+            let activeCount = manager.filteredGhostPorts.count
+            Image(systemName: "server.rack")
+            if activeCount > 0 {
+                Text("\(activeCount)")
+            }
         }
         .menuBarExtraStyle(.window)
         
