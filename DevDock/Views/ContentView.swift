@@ -8,7 +8,9 @@ struct ContentView: View {
     @State private var showLogsForWorkspace: Workspace?
     @State private var editingWorkspace: Workspace?
     @State private var activityPort: Int?
-    
+    /// Set when "Add project" was clicked on an existing group
+    @State private var addToGroup: WorkspaceGroupRef?
+
     // Panel size, remembered between launches
     @AppStorage("panelWidth") private var panelWidth: Double = 320
     @AppStorage("panelHeight") private var panelHeight: Double = 520
@@ -159,6 +161,7 @@ struct ContentView: View {
             .help("Settings")
             
             Button {
+                addToGroup = nil
                 showAddOverlay = true
             } label: {
                 Image(systemName: "plus.circle.fill")
@@ -189,6 +192,7 @@ struct ContentView: View {
                 .foregroundColor(.secondary)
             
             Button("Add Workspace") {
+                addToGroup = nil
                 showAddOverlay = true
             }
             .buttonStyle(.borderedProminent)
@@ -199,31 +203,138 @@ struct ContentView: View {
     
     // MARK: - Workspaces Section
     
+    /// What the list shows: a project on its own, or a group of projects
+    private enum WorkspaceItem: Identifiable {
+        case single(Workspace)
+        case group(id: UUID, name: String, members: [Workspace])
+
+        var id: UUID {
+            switch self {
+            case .single(let workspace): return workspace.id
+            case .group(let id, _, _): return id
+            }
+        }
+    }
+
+    private var workspaceItems: [WorkspaceItem] {
+        var items: [WorkspaceItem] = []
+        var seenGroups: Set<UUID> = []
+
+        for workspace in manager.workspaces {
+            guard let groupID = workspace.groupID else {
+                items.append(.single(workspace))
+                continue
+            }
+            guard !seenGroups.contains(groupID) else { continue }
+            seenGroups.insert(groupID)
+
+            let members = manager.workspaces.filter { $0.groupID == groupID }
+            items.append(.group(id: groupID, name: workspace.groupName ?? "Workspace", members: members))
+        }
+        return items
+    }
+
     private var workspacesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("WORKSPACES")
                 .font(.caption)
                 .fontWeight(.semibold)
                 .foregroundColor(.secondary)
-            
+
             LazyVStack(spacing: 6) {
-                ForEach(manager.workspaces) { workspace in
-                    WorkspaceRow(
-                        workspace: workspace,
-                        isHovered: hoveredWorkspace == workspace.id,
-                        onToggle: { manager.toggleWorkspace(id: workspace.id) },
-                        onDelete: { manager.removeWorkspace(id: workspace.id) },
-                        onShowLogs: { showLogsForWorkspace = workspace },
-                        onEdit: { editingWorkspace = workspace }
-                    )
-                    .onHover { hovering in
-                        hoveredWorkspace = hovering ? workspace.id : nil
+                ForEach(workspaceItems) { item in
+                    switch item {
+                    case .single(let workspace):
+                        workspaceRow(for: workspace)
+                    case .group(let id, let name, let members):
+                        groupCard(id: id, name: name, members: members)
                     }
                 }
             }
         }
     }
-    
+
+    private func workspaceRow(for workspace: Workspace) -> some View {
+        WorkspaceRow(
+            workspace: workspace,
+            isHovered: hoveredWorkspace == workspace.id,
+            onToggle: { manager.toggleWorkspace(id: workspace.id) },
+            onDelete: { manager.removeWorkspace(id: workspace.id) },
+            onShowLogs: { showLogsForWorkspace = workspace },
+            onEdit: { editingWorkspace = workspace }
+        )
+        .onHover { hovering in
+            hoveredWorkspace = hovering ? workspace.id : nil
+        }
+    }
+
+    /// A workspace made of several projects, shown together in one card
+    private func groupCard(id: UUID, name: String, members: [Workspace]) -> some View {
+        let runningCount = members.filter { $0.isRunning }.count
+        let anyRunning = runningCount > 0
+
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.caption)
+                    .foregroundColor(.accentColor)
+
+                Text(name)
+                    .font(.system(.body, design: .rounded))
+                    .fontWeight(.semibold)
+                    .lineLimit(1)
+
+                Text("\(runningCount)/\(members.count) running")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+
+                Spacer()
+
+                Button {
+                    addToGroup = WorkspaceGroupRef(id: id, name: name)
+                    showAddOverlay = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(.secondary)
+                .help("Add another project to \(name)")
+
+                Button {
+                    if anyRunning {
+                        manager.stopGroup(id)
+                    } else {
+                        manager.startGroup(id)
+                    }
+                } label: {
+                    Label(anyRunning ? "Stop all" : "Start all",
+                          systemImage: anyRunning ? "stop.fill" : "play.fill")
+                        .font(.caption)
+                        .foregroundColor(anyRunning ? .red : .green)
+                }
+                .buttonStyle(.plain)
+                .help(anyRunning ? "Stop every project in \(name)" : "Start every project in \(name)")
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+
+            ForEach(members) { workspace in
+                workspaceRow(for: workspace)
+            }
+        }
+        .padding(.bottom, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color.secondary.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+        )
+    }
+
     // MARK: - Ghost Ports Section
     
     private var ghostPortsSection: some View {
@@ -338,8 +449,27 @@ struct ContentView: View {
         VStack(spacing: 0) {
             AddWorkspaceOverlay(
                 isPresented: $showAddOverlay,
-                onAdd: { nickname, path, command in
-                    manager.addWorkspace(nickname: nickname, path: path, command: command)
+                existingGroup: addToGroup,
+                onAdd: { projects, workspaceName in
+                    if let group = addToGroup {
+                        // Adding to a workspace that already exists
+                        for project in projects {
+                            manager.addWorkspace(nickname: project.nickname, path: project.path,
+                                                 command: project.command,
+                                                 groupID: group.id, groupName: group.name)
+                        }
+                    } else if projects.count == 1, let project = projects.first {
+                        manager.addWorkspace(nickname: project.nickname, path: project.path,
+                                             command: project.command)
+                    } else {
+                        let groupID = UUID()
+                        for project in projects {
+                            manager.addWorkspace(nickname: project.nickname, path: project.path,
+                                                 command: project.command,
+                                                 groupID: groupID, groupName: workspaceName)
+                        }
+                    }
+                    addToGroup = nil
                 }
             )
         }
@@ -807,15 +937,41 @@ struct FlowLayout: Layout {
 
 // MARK: - Add Workspace Overlay
 
+/// Points at an existing group when adding one more project to it
+struct WorkspaceGroupRef: Equatable {
+    let id: UUID
+    let name: String
+}
+
+/// A finished project entry handed back by the add screen
+struct NewProject {
+    let nickname: String
+    let path: URL
+    let command: String
+}
+
+/// One project form on the add screen, while it is being filled in
+struct ProjectDraft: Identifiable {
+    let id = UUID()
+    var nickname = ""
+    var path: URL?
+    var command = "npm run dev"
+
+    var isComplete: Bool {
+        path != nil
+            && !nickname.trimmingCharacters(in: .whitespaces).isEmpty
+            && !command.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+}
+
 struct AddWorkspaceOverlay: View {
     @Binding var isPresented: Bool
-    let onAdd: (String, URL, String) -> Void
-    
-    @State private var nickname = ""
-    @State private var selectedPath: URL?
-    @State private var command = "npm run dev"
-    @State private var errorMessage: String?
-    
+    var existingGroup: WorkspaceGroupRef? = nil
+    let onAdd: ([NewProject], String) -> Void
+
+    @State private var workspaceName = ""
+    @State private var drafts: [ProjectDraft] = [ProjectDraft()]
+
     private let commonCommands = [
         "npm run dev",
         "npm start",
@@ -823,7 +979,19 @@ struct AddWorkspaceOverlay: View {
         "pnpm dev",
         "bun dev"
     ]
-    
+
+    /// A name for the whole workspace is only needed when it holds several projects
+    private var needsWorkspaceName: Bool {
+        existingGroup == nil && drafts.count > 1
+    }
+
+    private var screenTitle: String {
+        if let group = existingGroup {
+            return "Add to \(group.name)"
+        }
+        return "Add Workspace"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Header
@@ -835,122 +1003,65 @@ struct AddWorkspaceOverlay: View {
                         .font(.caption)
                 }
                 .buttonStyle(.plain)
-                
-                Text("Add Workspace")
+
+                Text(screenTitle)
                     .font(.headline)
-                
+                    .lineLimit(1)
+
                 Spacer()
             }
             .padding()
             .background(Color(nsColor: .windowBackgroundColor).opacity(0.8))
-            
+
             Divider()
-            
+
             // Form content
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    // Error message
-                    if let error = errorMessage {
+                VStack(alignment: .leading, spacing: 14) {
+                    if needsWorkspaceName {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("WORKSPACE NAME")
+                                .font(.caption2)
+                                .fontWeight(.semibold)
+                                .foregroundColor(.secondary)
+
+                            TextField("e.g., My App", text: $workspaceName)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+
+                    ForEach($drafts) { $draft in
+                        projectForm(for: $draft)
+                    }
+
+                    Button {
+                        drafts.append(ProjectDraft())
+                    } label: {
                         HStack {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundColor(.red)
-                            Text(error)
-                                .font(.caption)
-                                .foregroundColor(.red)
+                            Image(systemName: "plus.circle.fill")
+                            Text("Add another project")
                         }
-                        .padding(8)
-                        .background(Color.red.opacity(0.1))
-                        .cornerRadius(6)
+                        .frame(maxWidth: .infinity)
+                        .padding(6)
                     }
-                    
-                    // Folder picker
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("PROJECT FOLDER")
-                            .font(.caption2)
-                            .fontWeight(.semibold)
-                            .foregroundColor(.secondary)
-                        
-                        if let path = selectedPath {
-                            HStack {
-                                Image(systemName: "folder.fill")
-                                    .foregroundColor(.accentColor)
-                                Text(path.lastPathComponent)
-                                    .lineLimit(1)
-                                Spacer()
-                                Button("Change") {
-                                    selectFolder()
-                                }
-                                .buttonStyle(.plain)
-                                .foregroundColor(.accentColor)
-                            }
-                            .padding(8)
-                            .background(Color(nsColor: .controlBackgroundColor))
-                            .cornerRadius(6)
-                        } else {
-                            Button {
-                                selectFolder()
-                            } label: {
-                                HStack {
-                                    Image(systemName: "folder.badge.plus")
-                                    Text("Select Folder...")
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(8)
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
-                    
-                    // Nickname
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("NICKNAME")
-                            .font(.caption2)
-                            .fontWeight(.semibold)
-                            .foregroundColor(.secondary)
-                        
-                        TextField("e.g., My App Backend", text: $nickname)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                    
-                    // Command
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("START COMMAND")
-                            .font(.caption2)
-                            .fontWeight(.semibold)
-                            .foregroundColor(.secondary)
-                        
-                        TextField("npm run dev", text: $command)
-                            .textFieldStyle(.roundedBorder)
-                        
-                        // Quick command buttons
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 4) {
-                                ForEach(commonCommands, id: \.self) { cmd in
-                                    Button(cmd) {
-                                        command = cmd
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                                }
-                            }
-                        }
-                    }
+                    .buttonStyle(.bordered)
+                    .help("For example a backend next to a frontend")
                 }
                 .padding()
             }
-            
+
             Divider()
-            
+
             // Footer
             HStack {
                 Button("Cancel") {
                     isPresented = false
                 }
                 .buttonStyle(.plain)
-                
+
                 Spacer()
-                
-                Button("Add Workspace") {
+
+                Button(drafts.count > 1 ? "Add \(drafts.count) Projects" : (existingGroup == nil ? "Add Workspace" : "Add Project")) {
                     addWorkspace()
                 }
                 .buttonStyle(.borderedProminent)
@@ -959,75 +1070,192 @@ struct AddWorkspaceOverlay: View {
             .padding()
         }
     }
-    
-    private var isValid: Bool {
-        selectedPath != nil && !nickname.isEmpty && !command.isEmpty
+
+    // MARK: Project form
+
+    private func projectForm(for draft: Binding<ProjectDraft>) -> some View {
+        let number = (drafts.firstIndex { $0.id == draft.wrappedValue.id } ?? 0) + 1
+        let showsCard = drafts.count > 1
+
+        return VStack(alignment: .leading, spacing: 12) {
+            if showsCard {
+                HStack {
+                    Text("PROJECT \(number)")
+                        .font(.caption)
+                        .fontWeight(.bold)
+                        .foregroundColor(.accentColor)
+
+                    Spacer()
+
+                    Button {
+                        drafts.removeAll { $0.id == draft.wrappedValue.id }
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.caption)
+                            .foregroundColor(.red)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove this project")
+                }
+            }
+
+            // Folder picker
+            VStack(alignment: .leading, spacing: 4) {
+                Text("PROJECT FOLDER")
+                    .font(.caption2)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.secondary)
+
+                if let path = draft.wrappedValue.path {
+                    HStack {
+                        Image(systemName: "folder.fill")
+                            .foregroundColor(.accentColor)
+                        Text(path.lastPathComponent)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Change") {
+                            selectFolder(for: draft.wrappedValue.id)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundColor(.accentColor)
+                    }
+                    .padding(8)
+                    .background(Color(nsColor: .controlBackgroundColor))
+                    .cornerRadius(6)
+                } else {
+                    Button {
+                        selectFolder(for: draft.wrappedValue.id)
+                    } label: {
+                        HStack {
+                            Image(systemName: "folder.badge.plus")
+                            Text("Select Folder...")
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(8)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            // Nickname
+            VStack(alignment: .leading, spacing: 4) {
+                Text("NICKNAME")
+                    .font(.caption2)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.secondary)
+
+                TextField(number == 1 ? "e.g., Frontend" : "e.g., Backend", text: draft.nickname)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            // Command
+            VStack(alignment: .leading, spacing: 4) {
+                Text("START COMMAND")
+                    .font(.caption2)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.secondary)
+
+                TextField("npm run dev", text: draft.command)
+                    .textFieldStyle(.roundedBorder)
+
+                // Quick command buttons
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(commonCommands, id: \.self) { cmd in
+                            Button(cmd) {
+                                draft.wrappedValue.command = cmd
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(showsCard ? 10 : 0)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(showsCard ? Color.secondary.opacity(0.08) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(showsCard ? Color.secondary.opacity(0.2) : Color.clear, lineWidth: 1)
+        )
     }
-    
-    private func selectFolder() {
+
+    private var isValid: Bool {
+        guard !drafts.isEmpty, drafts.allSatisfy({ $0.isComplete }) else { return false }
+        if needsWorkspaceName {
+            return !workspaceName.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        return true
+    }
+
+    private func selectFolder(for draftID: UUID) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.message = "Select your project folder"
         panel.prompt = "Select"
-        
-        if panel.runModal() == .OK, let url = panel.url {
-            selectedPath = url
-            
-            // Auto-generate nickname from folder name if empty
-            if nickname.isEmpty {
-                nickname = url.lastPathComponent
-                    .replacingOccurrences(of: "-", with: " ")
-                    .replacingOccurrences(of: "_", with: " ")
-                    .capitalized
-            }
-            
-            // Try to detect project type for command
-            detectProjectType(at: url)
+
+        guard panel.runModal() == .OK, let url = panel.url,
+              let index = drafts.firstIndex(where: { $0.id == draftID }) else { return }
+
+        drafts[index].path = url
+
+        // Auto-generate nickname from folder name if empty
+        if drafts[index].nickname.isEmpty {
+            drafts[index].nickname = url.lastPathComponent
+                .replacingOccurrences(of: "-", with: " ")
+                .replacingOccurrences(of: "_", with: " ")
+                .capitalized
+        }
+
+        // Try to detect project type for command
+        if let detected = detectCommand(at: url) {
+            drafts[index].command = detected
         }
     }
-    
-    private func detectProjectType(at url: URL) {
+
+    private func detectCommand(at url: URL) -> String? {
         let fileManager = FileManager.default
-        
+
         if fileManager.fileExists(atPath: url.appendingPathComponent("package.json").path) {
             if let data = try? Data(contentsOf: url.appendingPathComponent("package.json")),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let scripts = json["scripts"] as? [String: String] {
-                if scripts.keys.contains("dev") {
-                    command = "npm run dev"
-                } else if scripts.keys.contains("start") {
-                    command = "npm start"
+                if scripts["dev"] != nil {
+                    return "npm run dev"
+                } else if scripts["start"] != nil {
+                    return "npm start"
                 }
             }
-            return
+            return nil
         }
-        
+
         if fileManager.fileExists(atPath: url.appendingPathComponent("Cargo.toml").path) {
-            command = "cargo run"
-            return
+            return "cargo run"
         }
-        
+
         if fileManager.fileExists(atPath: url.appendingPathComponent("go.mod").path) {
-            command = "go run ."
-            return
+            return "go run ."
         }
+
+        return nil
     }
-    
+
     private func addWorkspace() {
-        guard let path = selectedPath else {
-            errorMessage = "Please select a project folder"
-            return
+        guard isValid else { return }
+
+        let projects = drafts.compactMap { draft -> NewProject? in
+            guard let path = draft.path else { return nil }
+            return NewProject(nickname: draft.nickname.trimmingCharacters(in: .whitespaces),
+                              path: path,
+                              command: draft.command.trimmingCharacters(in: .whitespaces))
         }
-        
-        guard !nickname.isEmpty else {
-            errorMessage = "Please enter a nickname"
-            return
-        }
-        
-        errorMessage = nil
-        onAdd(nickname, path, command)
+
+        onAdd(projects, workspaceName.trimmingCharacters(in: .whitespaces))
         isPresented = false
     }
 }

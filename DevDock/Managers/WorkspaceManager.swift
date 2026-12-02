@@ -76,10 +76,32 @@ class WorkspaceManager: ObservableObject {
     
     // MARK: - Workspace Management
     
-    func addWorkspace(nickname: String, path: URL, command: String = "npm run dev") {
-        let workspace = Workspace(nickname: nickname, path: path, command: command)
-        workspaces.append(workspace)
+    func addWorkspace(nickname: String, path: URL, command: String = "npm run dev",
+                      groupID: UUID? = nil, groupName: String? = nil) {
+        let workspace = Workspace(nickname: nickname, path: path, command: command,
+                                  groupID: groupID, groupName: groupName)
+
+        // Keep the projects of one group next to each other
+        if let groupID, let last = workspaces.lastIndex(where: { $0.groupID == groupID }) {
+            workspaces.insert(workspace, at: last + 1)
+        } else {
+            workspaces.append(workspace)
+        }
         saveWorkspaces()
+    }
+
+    /// Start every stopped project in a group
+    func startGroup(_ groupID: UUID) {
+        for workspace in workspaces where workspace.groupID == groupID && !workspace.isRunning {
+            startWorkspace(id: workspace.id)
+        }
+    }
+
+    /// Stop every running project in a group
+    func stopGroup(_ groupID: UUID) {
+        for workspace in workspaces where workspace.groupID == groupID && workspace.isRunning {
+            stopWorkspace(id: workspace.id)
+        }
     }
     
     func removeWorkspace(at index: Int) {
