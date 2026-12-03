@@ -109,7 +109,7 @@ class ProcessRunner {
         return pid
     }
     
-    /// Start a program that MontePort does not manage afterwards. Used to
+    /// Start a program that PortMonte does not manage afterwards. Used to
     /// bring back a process that was switched off from the port list.
     /// The program is run directly with its original arguments, never
     /// through a shell, so nothing inside an argument can run as a command.
