@@ -109,6 +109,24 @@ class ProcessRunner {
         return pid
     }
     
+    /// Start a program that MontePort does not manage afterwards. Used to
+    /// bring back a process that was switched off from the port list.
+    /// The program is run directly with its original arguments, never
+    /// through a shell, so nothing inside an argument can run as a command.
+    func launchDetached(_ info: LaunchInfo) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: info.executable)
+        process.arguments = info.arguments
+        if !info.environment.isEmpty {
+            process.environment = info.environment
+        }
+        process.currentDirectoryURL = info.directory
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+    }
+
     /// Stop a running process
     func stop(pid: pid_t, force: Bool = false) {
         lock.lock()

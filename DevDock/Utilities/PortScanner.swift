@@ -8,6 +8,16 @@ struct ListeningPort: Identifiable, Equatable {
     let pid: pid_t
 }
 
+/// Exactly how a process was started: the program, each argument as its
+/// own string, its environment and its folder. Kept as separate strings so
+/// starting it again never goes through a shell.
+struct LaunchInfo: Equatable {
+    let executable: String
+    let arguments: [String]
+    let environment: [String: String]
+    let directory: URL?
+}
+
 /// One established TCP connection to a local port
 struct PortConnection: Equatable, Identifiable {
     let localPort: Int
@@ -182,6 +192,94 @@ class PortScanner {
                                   client: ownerByPair["\(row.remotePort)>\(row.localPort)"],
                                   bytesIn: row.bytesIn,
                                   bytesOut: row.bytesOut)
+        }
+    }
+
+    /// Find out how a process was started, so it can be started again
+    /// after it was stopped.
+    func launchInfo(pid: pid_t) async -> LaunchInfo? {
+        return await withCheckedContinuation { continuation in
+            guard let (executable, arguments, environment) = Self.processArguments(of: pid) else {
+                continuation.resume(returning: nil)
+                return
+            }
+
+            // lsof prints the folder on a line that starts with "n"
+            var directory: URL?
+            if let folderOutput = Self.run("/usr/sbin/lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"]) {
+                for line in folderOutput.split(separator: "\n") where line.hasPrefix("n") {
+                    directory = URL(fileURLWithPath: String(line.dropFirst()))
+                }
+            }
+            continuation.resume(returning: LaunchInfo(executable: executable,
+                                                      arguments: arguments,
+                                                      environment: environment,
+                                                      directory: directory))
+        }
+    }
+
+    /// Read the real argument list of a process from the kernel. Unlike the
+    /// text `ps` prints, this keeps every argument separate, so spaces and
+    /// shell characters inside an argument stay plain data.
+    ///
+    /// Layout of the buffer: argument count, program path, padding, then
+    /// the arguments and the environment as null-terminated strings.
+    private static func processArguments(of pid: pid_t) -> (String, [String], [String: String])? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0 else { return nil }
+
+        let count = Int(buffer.withUnsafeBytes { $0.load(as: Int32.self) })
+        var index = MemoryLayout<Int32>.size
+
+        func nextString() -> String? {
+            guard index < size else { return nil }
+            let start = index
+            while index < size && buffer[index] != 0 { index += 1 }
+            let text = String(decoding: buffer[start..<index], as: UTF8.self)
+            index += 1
+            return text
+        }
+
+        guard let executable = nextString(), executable.hasPrefix("/") else { return nil }
+        while index < size && buffer[index] == 0 { index += 1 }
+
+        var all: [String] = []
+        while all.count < count, let argument = nextString() {
+            all.append(argument)
+        }
+        guard all.count == count, count > 0 else { return nil }
+
+        var environment: [String: String] = [:]
+        while let entry = nextString(), !entry.isEmpty {
+            if let equals = entry.firstIndex(of: "=") {
+                environment[String(entry[..<equals])] = String(entry[entry.index(after: equals)...])
+            }
+        }
+
+        // The first argument is the program's own name
+        return (executable, Array(all.dropFirst()), environment)
+    }
+
+    private static func run(_ path: String, _ arguments: [String]) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = arguments
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+
+        do {
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return String(data: data, encoding: .utf8)
+        } catch {
+            return nil
         }
     }
 
