@@ -234,7 +234,7 @@ var onRename: (String) -> Void = { _ in }
         if isPendingStop { return "Click to keep it running" }
         if isListening { return "Stop the process using this port" }
         if model.stopped != nil { return "Start it again with the same command" }
-        return "MontePort does not know how to start this one"
+        return "PortMonte does not know how to start this one"
     }
 
     private func commitRename() {
