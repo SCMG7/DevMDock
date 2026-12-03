@@ -146,7 +146,7 @@ struct ContentView: View {
                 .font(.title2)
                 .foregroundColor(.accentColor)
             
-            Text("DevMDock")
+            Text("MontePort")
                 .font(.headline)
             
             Spacer()
@@ -822,7 +822,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Stop servers on quit")
                             .font(.body)
-                        Text("Stops every workspace server DevMDock started when the app quits")
+                        Text("Stops every workspace server MontePort started when the app quits")
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
